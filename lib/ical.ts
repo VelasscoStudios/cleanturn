@@ -52,14 +52,14 @@ export function isCompleteCalendar(icsText: string): boolean {
   return /^\s*BEGIN:VCALENDAR/i.test(icsText) && /END:VCALENDAR\s*$/i.test(icsText);
 }
 
-/** UIDs of every VEVENT in the feed, whatever its SUMMARY. */
-export function feedUids(icsText: string): Set<string> {
-  const uids = new Set<string>();
+/** UID -> SUMMARY of every VEVENT in the feed, whatever its SUMMARY. */
+export function feedUids(icsText: string): Map<string, string> {
+  const uids = new Map<string, string>();
   if (!/BEGIN:VCALENDAR/i.test(icsText)) return uids;
   const parsed = parseICS(icsText);
   for (const key of Object.keys(parsed)) {
     const c = parsed[key];
-    if (c?.type === "VEVENT" && c.uid) uids.add(String(c.uid));
+    if (c?.type === "VEVENT" && c.uid) uids.set(String(c.uid), summaryToString(c.summary) ?? "");
   }
   return uids;
 }

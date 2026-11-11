@@ -6,6 +6,8 @@ import {
   computeSameDay,
   feedSafetyError,
   cancelsStillInFeed,
+  stillInFeedMessage,
+  friendlyFeedError,
   createCoalescer,
   type ExistingBooking,
   type SameDayJobInput,
@@ -497,23 +499,27 @@ export async function syncProperty(
   // complete calendar, or the booking's UID is still there under another
   // SUMMARY. New bookings and date moves always go through.
   const complete = isCompleteCalendar(icsText);
-  let guardError = feedSafetyError(existingBookings, complete, cancels.length, today);
-  let suspect = guardError ? cancels : [];
-  if (!guardError) {
-    suspect = cancelsStillInFeed(cancels, existingBookings, feedUids(icsText));
-    if (suspect.length > 0) {
-      guardError = `${suspect.length} booking(s) still in the feed but no longer marked "Reserved"; holding cancellations`;
-    }
-  }
+  const incomplete = feedSafetyError(existingBookings, complete, cancels, today) !== null;
+  const summaries = feedUids(icsText);
+  const suspect = incomplete ? cancels : cancelsStillInFeed(cancels, existingBookings, summaries);
 
   const approved = opts.approvedCancelBookingIds;
-  if (guardError && approved && approved.size > 0 && !complete) {
-    throw new Error("feed is not a complete calendar right now; refusing to apply cancellations — try again later");
+  if (incomplete && approved && approved.size > 0) {
+    throw new Error(
+      "Airbnb is sending an incomplete calendar right now, so nothing was cancelled. Try again after the next sync."
+    );
   }
 
   const suspectIds = new Set(suspect.map((c) => c.bookingId));
   const toCancel = cancels.filter((c) => !suspectIds.has(c.bookingId) || approved?.has(c.bookingId));
-  const held = cancels.length - toCancel.length;
+  const heldList = cancels.filter((c) => !toCancel.includes(c));
+  const held = heldList.length;
+  const guardError =
+    held === 0
+      ? null
+      : incomplete
+        ? feedSafetyError(existingBookings, complete, heldList, today)
+        : stillInFeedMessage(heldList, existingBookings, summaries, today);
 
   const created = await applyCreates(property.id, property.cleanCostCents, creates);
   const moved = await applyMoves(moves);
@@ -622,7 +628,7 @@ export async function runSync(): Promise<SyncCounts> {
           where: { id: property.id },
           data: {
             syncStatus: "error",
-            syncError: message,
+            syncError: friendlyFeedError(message),
           },
         });
       } catch (updateErr) {

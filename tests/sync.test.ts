@@ -5,6 +5,9 @@ import {
   computeSameDay,
   feedSafetyError,
   cancelsStillInFeed,
+  stillInFeedMessage,
+  friendlyFeedError,
+  shortDate,
   createCoalescer,
   type ExistingBooking,
 } from "../lib/sync-core";
@@ -347,6 +350,8 @@ describe("feedSafetyError / cancelsStillInFeed (circuit breaker)", () => {
       job: { id: `j-${uid}`, status: jobStatus, cleanerId: null },
     };
   }
+  const cancelsFor = (bs: ExistingBooking[]) =>
+    bs.map((b) => ({ bookingId: b.id, jobId: b.job!.id, hadAssignedCleaner: false }));
   const four = [
     activeBooking("u1", "2026-07-10"),
     activeBooking("u2", "2026-07-15"),
@@ -355,22 +360,26 @@ describe("feedSafetyError / cancelsStillInFeed (circuit breaker)", () => {
   ];
 
   it("complete calendar: any number of cancels is trusted (gone from Airbnb = cancelled)", () => {
-    expect(feedSafetyError(four, true, 4, TODAY)).toBeNull();
-    expect(feedSafetyError(four, true, 3, TODAY)).toBeNull();
+    expect(feedSafetyError(four, true, cancelsFor(four), TODAY)).toBeNull();
+    expect(feedSafetyError(four, true, cancelsFor(four.slice(0, 3)), TODAY)).toBeNull();
   });
 
   it("incomplete feed (error page / cut-off) holds cancels while future bookings exist", () => {
-    expect(feedSafetyError(four, false, 3, TODAY)).toMatch(/not a complete calendar.*cancel 3 of 4.*holding/);
+    expect(feedSafetyError(four, false, cancelsFor(four.slice(1)), TODAY)).toBe(
+      "Airbnb sent an incomplete calendar (an error page or a cut-off download), so 3 cancellations are on hold " +
+        "to protect your schedule — checkouts Jul 15, Jul 20, Jul 25. Usually this clears on the next sync; " +
+        "if it keeps showing, re-copy the iCal export link from Airbnb."
+    );
   });
 
   it("incomplete feed that cancels nothing is fine", () => {
-    expect(feedSafetyError(four, false, 0, TODAY)).toBeNull();
+    expect(feedSafetyError(four, false, [], TODAY)).toBeNull();
   });
 
   it("ignores cancelled and past bookings when sizing what's at risk", () => {
     const cancelled: ExistingBooking = { ...activeBooking("u1", "2026-07-10"), status: "cancelled" };
     const past = activeBooking("u2", "2026-06-01");
-    expect(feedSafetyError([cancelled, past], false, 1, TODAY)).toBeNull();
+    expect(feedSafetyError([cancelled, past], false, cancelsFor([past]), TODAY)).toBeNull();
   });
 
   it("holds a cancel whose UID is still in the feed under another SUMMARY", () => {
@@ -381,7 +390,12 @@ describe("feedSafetyError / cancelsStillInFeed (circuit breaker)", () => {
     const existing = [activeBooking("u1", "2026-07-10"), activeBooking("u2", "2026-07-15")];
     const { cancels } = reconcile(existing, parseIcs(text), TODAY);
     expect(cancels.map((c) => c.bookingId)).toEqual(["b-u1", "b-u2"]);
-    expect(cancelsStillInFeed(cancels, existing, feedUids(text)).map((c) => c.bookingId)).toEqual(["b-u1"]);
+    const held = cancelsStillInFeed(cancels, existing, feedUids(text));
+    expect(held.map((c) => c.bookingId)).toEqual(["b-u1"]);
+    expect(stillInFeedMessage(held, existing, feedUids(text), TODAY)).toBe(
+      '1 booking is still in the Airbnb calendar but now labelled "Booked" instead of "Reserved", so it was not ' +
+        "cancelled (on hold) — checkout Jul 10. Check it in Airbnb, then use Review cancellations if it is really cancelled."
+    );
   });
 });
 
@@ -390,7 +404,7 @@ describe("isCompleteCalendar / feedUids", () => {
     const text = icsWith([{ uid: "blk", start: "2027-08-07", end: "2027-11-12", summary: "Airbnb (Not available)" }]);
     expect(parseIcs(text)).toHaveLength(0);
     expect(isCompleteCalendar(text)).toBe(true);
-    expect([...feedUids(text)]).toEqual(["blk"]);
+    expect([...feedUids(text)]).toEqual([["blk", "Airbnb (Not available)"]]);
   });
 
   it("an HTML error page is not a calendar and has no UIDs", () => {
@@ -437,5 +451,32 @@ describe("createCoalescer", () => {
     const coalesce = createCoalescer<number>();
     await expect(coalesce(() => Promise.reject(new Error("boom")))).rejects.toThrow("boom");
     expect(await coalesce(async () => 7)).toBe(7);
+  });
+});
+
+describe("friendlyFeedError / shortDate (plain-English sync errors)", () => {
+  it("explains HTTP failures by what the admin should do", () => {
+    expect(friendlyFeedError("iCal fetch failed with status 404")).toMatch(/link doesn't exist \(HTTP 404\).*copy the current export link/);
+    expect(friendlyFeedError("iCal fetch failed with status 403")).toMatch(/refused this calendar link \(HTTP 403\)/);
+    expect(friendlyFeedError("iCal fetch failed with status 503")).toMatch(/Airbnb's calendar service had an error \(HTTP 503\).*retry/);
+    expect(friendlyFeedError("iCal fetch failed with status 429")).toMatch(/rate-limiting/);
+  });
+
+  it("explains network, timeout, bad-link and size failures", () => {
+    expect(friendlyFeedError("This operation was aborted")).toMatch(/timed out.*retry/);
+    expect(friendlyFeedError("fetch failed")).toMatch(/network error/);
+    expect(friendlyFeedError("Refused to fetch iCal URL: SSRF guard rejected host/protocol")).toMatch(/isn't an https Airbnb link/);
+    expect(friendlyFeedError("Refused to follow iCal redirect: SSRF guard rejected target")).toMatch(/isn't an https Airbnb link/);
+    expect(friendlyFeedError("iCal fetch exceeded redirect limit")).toMatch(/redirected/);
+    expect(friendlyFeedError("iCal response exceeded 1MB cap")).toMatch(/over 1 MB/);
+  });
+
+  it("passes unknown errors through unchanged", () => {
+    expect(friendlyFeedError("something odd")).toBe("something odd");
+  });
+
+  it("formats dates, adding the year only when it differs", () => {
+    expect(shortDate("2026-12-13", "2026-11-10")).toBe("Dec 13");
+    expect(shortDate("2027-07-11", "2026-11-10")).toBe("Jul 11, 2027");
   });
 });

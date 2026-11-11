@@ -317,7 +317,10 @@ export default function PropertiesClient({
                     <span className="err">
                       ● {p.syncError ? p.syncError : "Feed error — check iCal URL"}
                     </span>
-                    {p.syncError?.includes("holding cancellations") && (
+                    <div style={{ color: "var(--muted)", fontSize: 12, marginTop: 4 }}>
+                      {p.lastSyncAt ? `Last good sync ${timeAgo(p.lastSyncAt)}` : "Has never synced successfully"}
+                    </div>
+                    {p.syncError?.includes("on hold") && (
                       <ReviewCancellations propertyId={p.id} onDone={() => router.refresh()} />
                     )}
                   </>

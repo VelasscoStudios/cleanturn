@@ -167,10 +167,10 @@ export function reconcile(
 export function feedSafetyError(
   existingBookings: ExistingBooking[],
   feedIsComplete: boolean,
-  cancelCount: number,
+  cancels: ReconcileCancel[],
   todayStr: string
 ): string | null {
-  if (feedIsComplete || cancelCount === 0) return null;
+  if (feedIsComplete || cancels.length === 0) return null;
 
   const futureActive = existingBookings.filter(
     (b) =>
@@ -181,7 +181,13 @@ export function feedSafetyError(
   ).length;
   if (futureActive === 0) return null;
 
-  return `feed is not a complete calendar (error page or cut-off download) and would cancel ${cancelCount} of ${futureActive} future booking(s); holding cancellations`;
+  const n = cancels.length;
+  return (
+    `Airbnb sent an incomplete calendar (an error page or a cut-off download), so ` +
+    `${plural(n, "cancellation is", "cancellations are")} on hold to protect your schedule — ` +
+    `${checkoutList(cancels, existingBookings, todayStr)}. ` +
+    `Usually this clears on the next sync; if it keeps showing, re-copy the iCal export link from Airbnb.`
+  );
 }
 
 /**
@@ -193,10 +199,93 @@ export function feedSafetyError(
 export function cancelsStillInFeed(
   cancels: ReconcileCancel[],
   existingBookings: ExistingBooking[],
-  feedUids: ReadonlySet<string>
+  feedUids: ReadonlySet<string> | ReadonlyMap<string, string>
 ): ReconcileCancel[] {
   const uidById = new Map(existingBookings.map((b) => [b.id, b.icalUid]));
   return cancels.filter((c) => feedUids.has(uidById.get(c.bookingId) ?? ""));
+}
+
+/** Admin-facing message for cancels held by cancelsStillInFeed. */
+export function stillInFeedMessage(
+  held: ReconcileCancel[],
+  existingBookings: ExistingBooking[],
+  feedSummaries: ReadonlyMap<string, string>,
+  todayStr: string
+): string {
+  const uidById = new Map(existingBookings.map((b) => [b.id, b.icalUid]));
+  const labels = [...new Set(held.map((c) => feedSummaries.get(uidById.get(c.bookingId) ?? "") ?? "?"))];
+  const n = held.length;
+  return (
+    `${plural(n, "booking is", "bookings are")} still in the Airbnb calendar but now labelled ` +
+    `${labels.map((l) => `"${l}"`).join(", ")} instead of "Reserved", so ${n === 1 ? "it was" : "they were"} not cancelled (on hold) — ` +
+    `${checkoutList(held, existingBookings, todayStr)}. ` +
+    `Check ${n === 1 ? "it" : "them"} in Airbnb, then use Review cancellations if ${n === 1 ? "it is" : "they are"} really cancelled.`
+  );
+}
+
+/**
+ * Plain-English version of a feed fetch/parse failure, for the Properties
+ * page. Unknown errors pass through unchanged.
+ */
+export function friendlyFeedError(raw: string): string {
+  const status = raw.match(/iCal fetch failed with status (\d{3})/);
+  if (status) {
+    const code = Number(status[1]);
+    if (code === 404 || code === 410) {
+      return `Airbnb says this calendar link doesn't exist (HTTP ${code}). The iCal link was probably reset or the listing removed — copy the current export link from Airbnb (Calendar → Availability → Connect calendars) and paste it into this property.`;
+    }
+    if (code === 401 || code === 403) {
+      return `Airbnb refused this calendar link (HTTP ${code}). The link may be outdated — copy the current export link from Airbnb and paste it into this property.`;
+    }
+    if (code === 429) {
+      return `Airbnb is rate-limiting calendar downloads (HTTP 429). Nothing to do — the next sync will retry.`;
+    }
+    if (code >= 500) {
+      return `Airbnb's calendar service had an error (HTTP ${code}). Nothing to do — the next sync will retry.`;
+    }
+    return `Airbnb returned an unexpected response (HTTP ${code}) for this calendar link. If it keeps showing, re-copy the iCal export link from Airbnb.`;
+  }
+  if (/SSRF guard/.test(raw)) {
+    return `This iCal link isn't an https Airbnb link, so it wasn't downloaded. Paste the export link from Airbnb (it starts with https://www.airbnb.).`;
+  }
+  if (/redirect/i.test(raw)) {
+    return `Airbnb redirected the calendar link somewhere unexpected, so it wasn't followed. Re-copy the iCal export link from Airbnb.`;
+  }
+  if (/1MB cap/.test(raw)) {
+    return `Airbnb sent an unexpectedly large calendar (over 1 MB), so it was skipped. Re-copy the iCal export link from Airbnb.`;
+  }
+  if (/abort|timed? ?out|ETIMEDOUT/i.test(raw)) {
+    return `Couldn't reach Airbnb in time (download timed out). Nothing to do — the next sync will retry.`;
+  }
+  if (/fetch failed|ENOTFOUND|ECONNRESET|ECONNREFUSED|EAI_AGAIN/i.test(raw)) {
+    return `Couldn't connect to Airbnb (network error). Nothing to do — the next sync will retry.`;
+  }
+  return raw;
+}
+
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/** "2026-12-13" -> "Dec 13" (adds the year when it isn't today's year). */
+export function shortDate(d: string, todayStr: string): string {
+  const [y, m, day] = d.split("-");
+  const base = `${MONTHS[Number(m) - 1]} ${Number(day)}`;
+  return y === todayStr.slice(0, 4) ? base : `${base}, ${y}`;
+}
+
+function plural(n: number, one: string, many: string): string {
+  return `${n} ${n === 1 ? one : many}`;
+}
+
+/** "checkouts Dec 13, Dec 20, Dec 29 + 2 more" */
+function checkoutList(cancels: ReconcileCancel[], existingBookings: ExistingBooking[], todayStr: string): string {
+  const byId = new Map(existingBookings.map((b) => [b.id, b]));
+  const dates = cancels
+    .map((c) => byId.get(c.bookingId)?.checkoutDate)
+    .filter((d): d is string => !!d)
+    .sort();
+  const shown = dates.slice(0, 5).map((d) => shortDate(d, todayStr));
+  const more = dates.length > 5 ? ` + ${dates.length - 5} more` : "";
+  return `${dates.length === 1 ? "checkout" : "checkouts"} ${shown.join(", ")}${more}`;
 }
 
 /**

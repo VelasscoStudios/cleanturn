@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { requireAdminApi, assertFetchHeader } from "@/lib/auth";
 import { previewCancellations, applyApprovedCancellations } from "@/lib/sync";
+import { friendlyFeedError } from "@/lib/sync-core";
 
 /**
  * Held-cancellation review for a property whose sync circuit breaker tripped.
@@ -23,7 +24,7 @@ export async function GET(
     return NextResponse.json({ cancellations });
   } catch (err) {
     const message = err instanceof Error ? err.message : "Failed to read feed";
-    return NextResponse.json({ error: message }, { status: message === "Property not found" ? 404 : 502 });
+    return NextResponse.json({ error: friendlyFeedError(message) }, { status: message === "Property not found" ? 404 : 502 });
   }
 }
 
@@ -54,6 +55,6 @@ export async function POST(
     return NextResponse.json(result);
   } catch (err) {
     const message = err instanceof Error ? err.message : "Failed to apply";
-    return NextResponse.json({ error: message }, { status: message === "Property not found" ? 404 : 502 });
+    return NextResponse.json({ error: friendlyFeedError(message) }, { status: message === "Property not found" ? 404 : 502 });
   }
 }

@@ -248,7 +248,10 @@ describe("Airbnb renames 'Reserved' (UIDs still in the feed)", () => {
     await runSync();
     let s = await state(prop.id);
     expect(s.p.syncStatus).toBe("error");
-    expect(s.p.syncError).toMatch(/3 booking\(s\) still in the feed.*holding cancellations/);
+    expect(s.p.syncError).toBe(
+      '3 bookings are still in the Airbnb calendar but now labelled "Booked" instead of "Reserved", so they were not ' +
+        "cancelled (on hold) — checkouts Dec 3, Dec 7, Dec 11. Check them in Airbnb, then use Review cancellations if they are really cancelled."
+    );
     expect(s.p.lastSyncAt?.toISOString()).toBe("2026-10-31T00:00:00.000Z"); // 6h alert clock not reset
     for (const u of ["a", "b", "c"]) expect(s.by[`${u}@airbnb.com`].status).toBe("active");
     expect(s.by["new@airbnb.com"].status).toBe("active"); // creates still applied
@@ -269,6 +272,7 @@ describe("Airbnb renames 'Reserved' (UIDs still in the feed)", () => {
     expect(s.p.syncStatus).toBe("error");
     expect(s.by["a@airbnb.com"].status).toBe("cancelled");
     expect(s.by["b@airbnb.com"].status).toBe("active");
+    expect(s.p.syncError).toMatch(/^2 bookings are still .* checkouts Dec 7, Dec 11\./);
   });
 });
 
@@ -282,7 +286,7 @@ describe("the breaker still protects against genuinely broken feeds", () => {
     await runSync();
     let s = await state(prop.id);
     expect(s.p.syncStatus).toBe("error");
-    expect(s.p.syncError).toMatch(/not a complete calendar/);
+    expect(s.p.syncError).toMatch(/^Airbnb sent an incomplete calendar .* 2 cancellations are on hold .* checkouts Dec 3, Dec 7\./);
     expect(s.by["x1@airbnb.com"].status).toBe("active");
     expect(s.by["x2@airbnb.com"].status).toBe("active");
 
@@ -295,7 +299,7 @@ describe("the breaker still protects against genuinely broken feeds", () => {
       params(prop.id)
     );
     expect(res.status).toBe(502);
-    expect((await res.json()).error).toMatch(/not a complete calendar/);
+    expect((await res.json()).error).toMatch(/incomplete calendar right now, so nothing was cancelled/);
     s = await state(prop.id);
     expect(s.by["x1@airbnb.com"].status).toBe("active");
   });
@@ -321,5 +325,16 @@ describe("the breaker still protects against genuinely broken feeds", () => {
     expect(noHeader.status).toBe(403);
     vi.mocked(requireAdminApi).mockResolvedValue(null as never);
     expect((await GET(new Request("http://localhost/x"), params(prop.id))).status).toBe(401);
+  });
+});
+
+describe("feed download failures read in plain English", () => {
+  it("a 404 (reset iCal link) tells the admin to re-copy the link", async () => {
+    const prop = await makeProperty("reset link");
+    // no feeds.set -> fake fetch returns 404
+    await runSync();
+    const s = await state(prop.id);
+    expect(s.p.syncStatus).toBe("error");
+    expect(s.p.syncError).toMatch(/^Airbnb says this calendar link doesn't exist \(HTTP 404\)/);
   });
 });
