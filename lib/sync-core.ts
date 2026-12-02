@@ -39,10 +39,19 @@ export type ReconcileCancel = {
   hadAssignedCleaner: boolean;
 };
 
+export type ReconcileReinstate = {
+  bookingId: string;
+  jobId: string | null;
+  checkinDate: string;
+  checkoutDate: string;
+};
+
 export type ReconcileResult = {
   creates: ReconcileCreate[];
   moves: ReconcileMove[];
   cancels: ReconcileCancel[];
+  /** Cancelled bookings that are back in the feed as reservations. */
+  reinstates: ReconcileReinstate[];
 };
 
 /**
@@ -56,6 +65,10 @@ export type ReconcileResult = {
  *    future date gets reset to assigned with cleared timestamps by the caller)
  *  - UID disappeared from the feed, booking still active, checkout >= today
  *    -> cancel
+ *  - Cancelled booking whose UID is back in the feed as a reservation
+ *    -> reinstate with the feed's dates. Airbnb sometimes serves a valid
+ *    calendar with reservations missing for a sync or two; without this, one
+ *    such response cancels bookings for good.
  *  - Never touch a booking that is fully in the past (checkout < today),
  *    whether it disappeared or not.
  */
@@ -67,6 +80,7 @@ export function reconcile(
   const creates: ReconcileCreate[] = [];
   const moves: ReconcileMove[] = [];
   const cancels: ReconcileCancel[] = [];
+  const reinstates: ReconcileReinstate[] = [];
 
   const existingByUid = new Map<string, ExistingBooking>();
   for (const b of existingBookings) {
@@ -92,8 +106,14 @@ export function reconcile(
     }
 
     if (existing.status === "cancelled") {
-      // A cancelled booking reappearing with the same UID is not
-      // reconstituted automatically — out of scope for this reconciler.
+      // Back in the feed as a reservation, so it is not cancelled — whatever
+      // its dates. (A stay that just ended still needs its clean paid.)
+      reinstates.push({
+        bookingId: existing.id,
+        jobId: existing.job?.id ?? null,
+        checkinDate: event.checkin,
+        checkoutDate: event.checkout,
+      });
       continue;
     }
 
@@ -144,6 +164,7 @@ export function reconcile(
     creates,
     moves,
     cancels,
+    reinstates,
   };
 }
 

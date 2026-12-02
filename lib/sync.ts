@@ -322,6 +322,39 @@ async function applyCancels(
   return count;
 }
 
+/**
+ * Undo a sync cancellation for bookings that are back in the feed. The job
+ * returns to the status its own timestamps imply; a job an admin already
+ * un-cancelled by hand keeps whatever status they gave it.
+ */
+async function applyReinstates(
+  reinstates: { bookingId: string; jobId: string | null; checkinDate: string; checkoutDate: string }[]
+): Promise<number> {
+  let count = 0;
+  for (const r of reinstates) {
+    await prisma.$transaction(async (tx) => {
+      await tx.booking.update({
+        where: { id: r.bookingId },
+        data: { status: "active", checkinDate: r.checkinDate, checkoutDate: r.checkoutDate },
+      });
+      if (!r.jobId) return;
+      const job = await tx.job.findUnique({ where: { id: r.jobId } });
+      if (!job) return;
+      const status =
+        job.status !== "cancelled"
+          ? job.status
+          : job.cleanedAt
+            ? "completed"
+            : job.arrivedAt
+              ? "in_progress"
+              : "assigned";
+      await tx.job.update({ where: { id: r.jobId }, data: { status, date: r.checkoutDate } });
+    });
+    count++;
+  }
+  return count;
+}
+
 // Exported for reuse by the manual-clean create route: a manually added job
 // must get the same-day-turnover flag if a booking checks in on its date.
 export async function recomputeSameDayForProperty(propertyId: string, today: string): Promise<void> {
@@ -470,6 +503,8 @@ export type PropertySyncResult = {
   created: number;
   moved: number;
   cancelled: number;
+  /** Cancelled bookings restored because they are back in the feed. */
+  reinstated: number;
   /** Cancellations the circuit breaker held back (not applied). */
   held: number;
   guardError: string | null;
@@ -492,7 +527,7 @@ export async function syncProperty(
   const icsText = await getIcsTextForProperty(property.icalUrl);
   const parsedEvents = parseIcs(icsText);
   const existingBookings = await loadExistingBookingsForProperty(property.id);
-  const { creates, moves, cancels } = reconcile(existingBookings, parsedEvents, today);
+  const { creates, moves, cancels, reinstates } = reconcile(existingBookings, parsedEvents, today);
 
   // Circuit breaker: a booking gone from a complete calendar was cancelled
   // and is applied. Cancels are held only when the feed is suspect — not a
@@ -524,6 +559,7 @@ export async function syncProperty(
   const created = await applyCreates(property.id, property.cleanCostCents, creates);
   const moved = await applyMoves(moves);
   const cancelled = await applyCancels(toCancel);
+  const reinstated = await applyReinstates(reinstates);
 
   await recomputeSameDayForProperty(property.id, today);
 
@@ -541,7 +577,7 @@ export async function syncProperty(
     });
   }
 
-  return { created, moved, cancelled, held, guardError: held > 0 ? guardError : null };
+  return { created, moved, cancelled, reinstated, held, guardError: held > 0 ? guardError : null };
 }
 
 export type HeldCancellation = {
@@ -604,6 +640,7 @@ export async function applyApprovedCancellations(
 export async function runSync(): Promise<SyncCounts> {
   const today = todayStr();
   const counts: SyncCounts = { created: 0, moved: 0, cancelled: 0, errors: 0 };
+  let reinstatedTotal = 0;
 
   const properties = await prisma.property.findMany({
     where: { active: true },
@@ -616,6 +653,7 @@ export async function runSync(): Promise<SyncCounts> {
       counts.created += r.created;
       counts.moved += r.moved;
       counts.cancelled += r.cancelled;
+      reinstatedTotal += r.reinstated;
       if (r.guardError) {
         counts.errors += 1;
         console.error(`[sync] property ${property.id} (${property.nickname}) held ${r.held} cancel(s):`, r.guardError);
@@ -660,7 +698,7 @@ export async function runSync(): Promise<SyncCounts> {
   // and log a failure while the run actually completes in-process, so the
   // authoritative record must not depend on the HTTP response reaching curl.
   console.log(
-    `[sync] done: created=${counts.created} moved=${counts.moved} cancelled=${counts.cancelled} errors=${counts.errors}`
+    `[sync] done: created=${counts.created} moved=${counts.moved} cancelled=${counts.cancelled} reinstated=${reinstatedTotal} errors=${counts.errors}`
   );
 
   return counts;

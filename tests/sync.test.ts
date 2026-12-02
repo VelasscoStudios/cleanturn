@@ -186,6 +186,37 @@ describe("reconcile — moved bookings", () => {
   });
 });
 
+describe("reconcile — reinstating cancelled bookings", () => {
+  const cancelled = () => [
+    booking({
+      icalUid: "uid-1",
+      checkinDate: "2026-07-03",
+      checkoutDate: "2026-07-08",
+      status: "cancelled",
+      job: { id: "job-1", status: "cancelled", cleanerId: "cleaner-1" },
+    }),
+  ];
+
+  it("reinstates a cancelled booking that is back in the feed, with the feed's dates", () => {
+    const result = reconcile(cancelled(), [{ uid: "uid-1", checkin: "2026-07-04", checkout: "2026-07-09" }], TODAY);
+    expect(result.reinstates).toEqual([
+      { bookingId: "booking-1", jobId: "job-1", checkinDate: "2026-07-04", checkoutDate: "2026-07-09" },
+    ]);
+    expect(result.creates).toEqual([]);
+    expect(result.moves).toEqual([]);
+    expect(result.cancels).toEqual([]);
+  });
+
+  it("reinstates even when the stay has already ended, so the clean still counts", () => {
+    const result = reconcile(cancelled(), [{ uid: "uid-1", checkin: "2026-07-01", checkout: "2026-07-05" }], TODAY);
+    expect(result.reinstates).toHaveLength(1);
+  });
+
+  it("does not reinstate a cancelled booking that is still missing from the feed", () => {
+    expect(reconcile(cancelled(), [], TODAY).reinstates).toEqual([]);
+  });
+});
+
 describe("reconcile — cancelled bookings", () => {
   it("cancels a booking whose UID disappeared and checkout is today or future", () => {
     const existing = [
@@ -293,7 +324,7 @@ describe("reconcile — idempotency", () => {
       { uid: "uid-2", checkin: "2026-07-10", checkout: "2026-07-14" },
     ];
     const result = reconcile(existing, events, TODAY);
-    expect(result).toEqual({ creates: [], moves: [], cancels: [] });
+    expect(result).toEqual({ creates: [], moves: [], cancels: [], reinstates: [] });
   });
 });
 
